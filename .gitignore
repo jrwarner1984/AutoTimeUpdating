@@ -1,0 +1,17 @@
+# Build output
+build/
+dist/
+*.exe
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Run logs and scratch output
+logs/
+unknown_projects.csv
+
+# Excel files (company data, backups)
+*.xlsx
+*.xls
+~$*
