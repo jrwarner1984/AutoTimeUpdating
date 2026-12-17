@@ -85,8 +85,9 @@ PM_ALIAS_FILE = r"C:\Users\WarnerJo1\OneDrive - Carrier Corporation\Salesforce I
 # Refresh timeout safeguard (seconds)
 REFRESH_TIMEOUT_SEC = 1800  # 30 minutes (configurable)
 
-# How long to wait for OneDrive to upload the file, before and again after one nudge (seconds)
-SYNC_WAIT_SEC = 90
+# OneDrive upload: nudge it if not synced after the first wait, then keep watching (seconds)
+SYNC_NUDGE_SEC = 90
+SYNC_WAIT_SEC = 900  # 15 minutes in total
 
 # =========================
 # EXCEL REFRESH (DETERMINISTIC)
@@ -623,36 +624,40 @@ def onedrive_state(path: str) -> str:
 
 
 def wait_for_onedrive(path: str, timeout: int) -> str:
-    """Wait until OneDrive reports the file synced on two checks in a row, or the timeout passes."""
-    t0, streak, state = time.time(), 0, "unknown"
+    """Wait until OneDrive reports the file synced on three checks in a row, or the timeout passes."""
+    t0, streak, state, last = time.time(), 0, "unknown", None
     while time.time() - t0 < timeout:
         time.sleep(5)  # also gives OneDrive time to notice a file that was just saved
         state = onedrive_state(path)
-        print(f"• OneDrive status after {time.time() - t0:.0f}s: {state}")
+        if state != last:
+            print(f"• OneDrive status after {time.time() - t0:.0f}s: {state}")
+            last = state
         streak = streak + 1 if state == "synced" else 0
-        if streak >= 2:
+        if streak >= 3:
             return "synced"
     return "pending" if state == "synced" else state
 
 
 def ensure_uploaded(path: str) -> bool:
     """Data Shuttle reads the online copy, so confirm the upload; nudge OneDrive once if it stalls."""
-    state = wait_for_onedrive(path, SYNC_WAIT_SEC)
+    state = wait_for_onedrive(path, SYNC_NUDGE_SEC)
     if state != "synced":
         # Windows has no "sync now" command; a new timestamp makes OneDrive re-check the file.
-        say("      OneDrive hasn't uploaded it yet. Nudging it and waiting a little longer…")
+        say(f"      OneDrive hasn't uploaded it yet. Nudging it and watching for up to "
+            f"{(SYNC_WAIT_SEC - SYNC_NUDGE_SEC) // 60} more minutes…")
         try:
             os.utime(path, None)
         except OSError as e:
             print(f"• Nudge failed: {e}")
-        state = wait_for_onedrive(path, SYNC_WAIT_SEC)
+        state = wait_for_onedrive(path, SYNC_WAIT_SEC - SYNC_NUDGE_SEC)
     if state == "synced":
         say("      done: uploaded to OneDrive")
         return True
     what = ("OneDrive's status for the upload file couldn't be read" if state == "unknown"
             else "The upload file is saved on this PC, but OneDrive has NOT uploaded it")
     issue(what,
-          "Data Shuttle reads the online copy, so Smartsheet may get old data. Click the OneDrive cloud "
+          "Data Shuttle reads the online copy, so Smartsheet may get old data. Don't open the file in "
+          "Excel until this clears, because Excel can replace it with the old online copy. Click the OneDrive cloud "
           "icon by the clock and look for a message about this file. If asked, keep the copy on this PC. "
           "If there's no message, pause and resume syncing.")
     return False
@@ -964,6 +969,42 @@ def print_final_summary():
     say(f"  Full details: {LOG_PATH}")
 
 
+def show_popup(title: str, text: str, kind: str):
+    """Windows message box on top of other windows. kind: 'ok', 'warn' or 'error'. Never raises."""
+    import ctypes
+    icon = {"ok": 0x40, "warn": 0x30, "error": 0x10}[kind]
+    print(f"POPUP [{kind}] {title}: {text}")
+    try:
+        # 0x10000 = bring to front, 0x40000 = stay on top
+        ctypes.windll.user32.MessageBoxW(None, text, title, icon | 0x10000 | 0x40000)
+    except Exception as e:
+        print(f"• Popup could not be shown: {e}")
+
+
+def popup_content(error: Exception = None) -> tuple:
+    """(title, text, kind) describing how the run ended."""
+    now = time.strftime("%I:%M %p").lstrip("0")
+    if error is not None:
+        if STATS.get("saved"):
+            head = "The hours were saved on this PC, but the run stopped before the upload was confirmed."
+        else:
+            head = "The upload file was NOT updated. Smartsheet keeps the previous data."
+        return ("Hours update FAILED",
+                f"{head}\n\nWhat happened: {str(error)[:300]}\n\nWhat to do: {explain_failure(error)}", "error")
+    if not STATS.get("uploaded"):
+        what, why = next(((w, y) for w, y in ISSUES if "OneDrive" in w), ("OneDrive sync not confirmed", ""))
+        others = len(ISSUES) - 1
+        extra = f"\n\n{others} other thing(s) to check are listed in the run window." if others > 0 else ""
+        return "Hours saved, but NOT synced", f"{what}.\n\n{why}{extra}", "warn"
+    done = f"Hours updated and synced to OneDrive at {now}."
+    if ISSUES:
+        return ("Hours updated and synced, with items to check",
+                done + "\n\nWorth a look:\n" + "\n".join(f"- {w}" for w, _ in ISSUES), "warn")
+    jobs = "\n".join(f"{r}: {STATS[r]['jobs']:,} jobs, {STATS[r]['changed']} changed, {len(STATS[r]['added'])} new"
+                     for r in DEST_SHEETS if r in STATS)
+    return "Hours updated and synced", f"{done}\n\n{jobs}", "ok"
+
+
 def explain_failure(e: Exception) -> str:
     msg = str(e)
     if "Query refresh failed" in msg:
@@ -980,9 +1021,11 @@ def explain_failure(e: Exception) -> str:
 if __name__ == "__main__":
     start_log()
     say("AutoUpdateTime: Power BI hours → Regional Hours Upload to Smartsheet")
+    run_error = None
     try:
         main()
     except Exception as e:
+        run_error = e
         traceback.print_exc(file=_log_fh) if _log_fh else traceback.print_exc()
         line = "=" * 64
         say("")
@@ -996,6 +1039,7 @@ if __name__ == "__main__":
         say(f"  What to do:    {explain_failure(e)}")
         say(f"  Full details:  {LOG_PATH}")
     finally:
+        show_popup(*popup_content(run_error))
         if _log_fh:
             _log_fh.close()
         input("\nPress Enter to exit…")
